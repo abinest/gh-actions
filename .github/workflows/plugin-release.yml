@@ -1,0 +1,146 @@
+name: Plugin release
+
+# Publish-only: the caller's own job builds and packs the plugin and uploads
+# the archive as a workflow artifact; this workflow verifies and releases it.
+#
+# Permissions are intentionally not declared here: a called workflow can only
+# narrow its caller's token, and declaring id-token/attestations would stop
+# every caller that does not grant them, even with `attest: false`.
+# Callers grant the release job: contents: write (+ id-token: write and
+# attestations: write when `attest` is true).
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: >-
+          Workflow artifact holding exactly one <id>-<version>.tgz and its
+          .tgz.sha256, uploaded by an earlier job of the caller.
+        type: string
+        default: plugin-archive
+      attest:
+        description: Create a build provenance attestation for the archive.
+        type: boolean
+        default: false
+
+jobs:
+  release:
+    name: Verify and release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Download archive
+        uses: actions/download-artifact@v5
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: artifact
+
+      - name: Check artifact contract
+        id: archive
+        working-directory: artifact
+        run: |
+          shopt -s nullglob dotglob
+          all=(*)
+          archives=(*.tgz)
+          sums=(*.tgz.sha256)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "::error::Artifact must contain exactly one .tgz, found ${#archives[@]}"
+            exit 1
+          fi
+          if [ "${#sums[@]}" -ne 1 ] || [ "${sums[0]}" != "${archives[0]}.sha256" ]; then
+            echo "::error::Artifact must contain '${archives[0]}.sha256' next to the archive"
+            exit 1
+          fi
+          if [ "${#all[@]}" -ne 2 ]; then
+            echo "::error::Artifact must contain only the archive and its checksum, found ${#all[@]} entries"
+            exit 1
+          fi
+          echo "name=${archives[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify checksum
+        working-directory: artifact
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.name }}
+        run: sha256sum -c "$ARCHIVE.sha256"
+
+      - name: Verify archive against tag
+        id: plugin
+        working-directory: artifact
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.name }}
+        run: |
+          manifest=$(tar -xzOf "$ARCHIVE" plugin.json) || {
+            echo "::error::Archive '$ARCHIVE' has no plugin.json at its root"
+            exit 1
+          }
+          id=$(jq -er '.id | strings' <<<"$manifest") || {
+            echo "::error::plugin.json in '$ARCHIVE' has no string 'id'"
+            exit 1
+          }
+          version=$(jq -er '.version | strings' <<<"$manifest") || {
+            echo "::error::plugin.json in '$ARCHIVE' has no string 'version'"
+            exit 1
+          }
+          if [ "$TAG" != "$version" ]; then
+            echo "::error::Tag '$TAG' does not match plugin.json version '$version'"
+            exit 1
+          fi
+          if [ "$ARCHIVE" != "$id-$version.tgz" ]; then
+            echo "::error::Archive '$ARCHIVE' is not named '$id-$version.tgz'"
+            exit 1
+          fi
+          case "$TAG" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          {
+            echo "id=$id"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+      # Redirect straight to a file: command substitution would strip trailing
+      # newlines and the asset must be byte-identical to the archived manifest.
+      # Written outside artifact/ so the downloaded files stay untouched.
+      - name: Extract manifest asset
+        id: manifest
+        working-directory: artifact
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.name }}
+        run: |
+          dir="$RUNNER_TEMP/release-manifest"
+          mkdir -p "$dir"
+          tar -xzOf "$ARCHIVE" plugin.json > "$dir/plugin.json"
+          echo "path=$dir/plugin.json" >> "$GITHUB_OUTPUT"
+
+      - name: Fail if the release already has assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          count=$(gh release view "$TAG" --json assets --jq '.assets | length' 2>/dev/null || echo 0)
+          if [ "$count" != "0" ]; then
+            echo "::error::Release '$TAG' already has $count asset(s); refusing to overwrite"
+            exit 1
+          fi
+
+      - name: Attest build provenance
+        if: ${{ inputs.attest }}
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: artifact/${{ steps.archive.outputs.name }}
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: ${{ env.TAG }}
+          prerelease: ${{ steps.plugin.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            artifact/${{ steps.archive.outputs.name }}
+            artifact/${{ steps.archive.outputs.name }}.sha256
+            ${{ steps.manifest.outputs.path }}
